@@ -22,7 +22,7 @@ use crate::{
 use async_trait::async_trait;
 use base64::{self, Engine};
 use chrono::{DateTime, Utc};
-use futures::Stream;
+use futures::stream::{Stream, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -185,12 +185,13 @@ struct OllamaChatResponseMessage {
 
 #[derive(Deserialize, Debug)]
 struct OllamaChatStreamResponse {
-    message: OllamaChatStreamMessage,
+    message: Option<OllamaChatStreamMessage>,
 }
 
 #[derive(Deserialize, Debug)]
 struct OllamaChatStreamMessage {
-    content: String,
+    content: Option<String>,
+    thinking: Option<String>,
 }
 
 /// Request payload for Ollama's generate API endpoint.
@@ -544,7 +545,7 @@ impl ChatProvider for Ollama {
 
         let resp = resp.error_for_status()?;
 
-        Ok(crate::chat::create_sse_stream(resp, parse_ollama_sse))
+        Ok(create_ndjson_stream(resp, parse_ollama_sse))
     }
 }
 
@@ -731,12 +732,22 @@ fn parse_ollama_sse(chunk: &str) -> Result<Option<String>, LLMError> {
 
     for line in chunk.lines() {
         let line = line.trim();
+        if line.is_empty() { continue; }
 
         match serde_json::from_str::<OllamaChatStreamResponse>(line) {
             Ok(data) => {
-                collected_content.push_str(&data.message.content);
+                if let Some(msg) = data.message {
+                    if let Some(thinking) = msg.thinking {
+                        collected_content.push_str(&thinking);
+                    }
+                    if let Some(content) = msg.content {
+                        collected_content.push_str(&content);
+                    }
+                }
             }
-            Err(e) => return Err(LLMError::JsonError(e.to_string())),
+            Err(e) => {
+                log::warn!("Failed to parse Ollama chunk: {} - Error: {}", line, e);
+            }
         }
     }
 
@@ -745,4 +756,79 @@ fn parse_ollama_sse(chunk: &str) -> Result<Option<String>, LLMError> {
     } else {
         Ok(Some(collected_content))
     }
+}
+
+use bytes::Bytes;
+
+#[derive(Default)]
+struct NdJsonState {
+    buffer: String,
+    utf8_buffer: Vec<u8>,
+}
+
+impl NdJsonState {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.utf8_buffer.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.utf8_buffer) {
+            Ok(text) => {
+                self.buffer.push_str(text);
+                self.utf8_buffer.clear();
+            }
+            Err(err) => self.consume_valid_prefix(err.valid_up_to()),
+        }
+    }
+
+    fn consume_valid_prefix(&mut self, valid_up_to: usize) {
+        if valid_up_to == 0 {
+            return;
+        }
+        let valid = String::from_utf8_lossy(&self.utf8_buffer[..valid_up_to]);
+        self.buffer.push_str(&valid);
+        self.utf8_buffer.drain(..valid_up_to);
+    }
+
+    fn drain_events<F>(&mut self, parser: &F) -> Vec<Result<String, LLMError>>
+    where
+        F: Fn(&str) -> Result<Option<String>, LLMError>,
+    {
+        let mut results = Vec::new();
+        while let Some(pos) = self.buffer.find('\n') {
+            let event = self.buffer[..pos].to_string();
+            self.buffer.drain(..pos + 1);
+            
+            let event = event.trim();
+            if !event.is_empty() {
+                match parser(event) {
+                    Ok(Some(content)) => results.push(Ok(content)),
+                    Ok(None) => {}
+                    Err(err) => results.push(Err(err)),
+                }
+            }
+        }
+        results
+    }
+}
+
+fn create_ndjson_stream<F>(
+    response: reqwest::Response,
+    parser: F,
+) -> Pin<Box<dyn Stream<Item = Result<String, LLMError>> + Send>>
+where
+    F: Fn(&str) -> Result<Option<String>, LLMError> + Send + 'static,
+{
+    let stream = response
+        .bytes_stream()
+        .scan(NdJsonState::default(), move |state, chunk| {
+            let results = match chunk {
+                Ok(bytes) => {
+                    state.push_bytes(&bytes);
+                    state.drain_events(&parser)
+                }
+                Err(err) => vec![Err(LLMError::HttpError(err.to_string()))],
+            };
+            async move { Some(results) }
+        })
+        .flat_map(futures::stream::iter);
+
+    Box::pin(stream)
 }
